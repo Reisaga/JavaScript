@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mypikpak Video & File Download
 // @name:zh      Mypikpak视频与文件下载器
-// @namespace    https://github.com/hugeWrongMistake/MypikpakVideoDownloader_direct
+// @namespace    https://github.com/Reisaga/JavaScript/blob/main/mypikpak.js
 // @author       hugeWrongMistake
 // @version      2026-12-15
 // @description  A Tampermonkey script for downloading videos and files from mypikpak.
