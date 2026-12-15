@@ -30,11 +30,15 @@
     const MAX_CAPTURED_ITEMS = 120;
     const MAX_JSON_DEPTH = 12;
     const MAX_VUE_NODES = 150;
+    const MAX_LIST_PREVIEW_ITEMS = 25;
     const LARGE_FILE_THRESHOLD_BYTES = 512 * 1024 * 1024;
     const PROBE_TIMEOUT_MS = 4000;
     const DOWNLOAD_STALL_TIMEOUT_MS = 20000;
     const ACTIVE_DOWNLOAD_TTL_MS = 30000;
     const LAZY_FETCH_WAIT_MS = 1400;
+    const PRIORITY_ORIGINAL = 3;
+    const PRIORITY_LINK = 2;
+    const PRIORITY_MEDIA = 1;
     const INVALID_FILENAME_PATTERN = /[\\/:*?"<>|\r\n\t]+/g;
     const LEADING_DOTS_PATTERN = /^\.+/;
     const FILE_NAME_PATTERN = /\.[a-z0-9]{1,8}$/i;
@@ -53,11 +57,12 @@
     const NAME_QUERY_KEYS = ["filename", "file", "name", "title", "dl"];
     const DIRECT_URL_KEYS = ["web_content_link", "download_url", "file_url", "signed_url", "redirect_url", "url", "href"];
     const activeDownloads = new Map();
-    const capturedVideos = new Map();
-    const capturedArchives = new Map();
-    const capturedFiles = new Map();
+    const capturedAssets = new Map();
     const knownUrlSizes = new Map();
     const hookedXhrs = new WeakSet();
+    let lastRouteKey = "";
+    let isPromptActive = false;
+    let isInternalDispatch = false;
 
     function sanitizeFilename(rawName, fallback) {
         if (typeof rawName !== "string") {
@@ -116,6 +121,19 @@
         }
     }
 
+    function buildUrlCanonicalKey(rawUrl) {
+        try {
+            const parsed = new URL(rawUrl, window.location.href);
+            const fid = parsed.searchParams.get("fid") || parsed.searchParams.get("id") || "";
+            if (fid) {
+                return "fid:" + fid;
+            }
+            return parsed.origin + parsed.pathname;
+        } catch (err) {
+            return rawUrl;
+        }
+    }
+
     function appendIndexToFilename(filename, index, total) {
         if (total <= 1) {
             return filename;
@@ -140,18 +158,13 @@
         return 0;
     }
 
-    function storeBoundedEntry(map, url, name) {
-        if (!isValidDownloadUrl(url) || url.startsWith("blob:")) {
-            return;
+    function resetCapturedAssetsIfRouteChanged() {
+        const currentRoute = window.location.pathname + window.location.search;
+        if (lastRouteKey && lastRouteKey !== currentRoute) {
+            capturedAssets.clear();
+            knownUrlSizes.clear();
         }
-        if (!map.has(url) && map.size >= MAX_CAPTURED_ITEMS) {
-            const oldestKey = map.keys().next().value;
-            map.delete(oldestKey);
-        }
-        const existing = map.get(url);
-        if (!existing || (name && existing === "")) {
-            map.set(url, name || existing || "");
-        }
+        lastRouteKey = currentRoute;
     }
 
     function recordUrlSize(url, byteSize) {
@@ -166,11 +179,13 @@
         knownUrlSizes.set(url, size);
     }
 
-    function recordCapturedAsset(url, rawName, hintKind, byteSize) {
+    function recordCapturedAsset(url, rawName, hintKind, byteSize, priority, groupId) {
         if (!isValidDownloadUrl(url) || url.startsWith("blob:")) {
             return;
         }
-        recordUrlSize(url, byteSize);
+        resetCapturedAssetsIfRouteChanged();
+        const normalizedSize = normalizeByteSize(byteSize);
+        recordUrlSize(url, normalizedSize);
         const resolvedName = sanitizeFilename(rawName || extractNameFromUrl(url, ""), "");
         const isArchive = hintKind === "archive"
             || (resolvedName !== "" && ARCHIVE_NAME_PATTERN.test(resolvedName))
@@ -178,13 +193,40 @@
         const isVideo = hintKind === "video"
             || (resolvedName !== "" && VIDEO_NAME_PATTERN.test(resolvedName))
             || VIDEO_EXTENSION_PATTERN.test(url);
-        storeBoundedEntry(capturedFiles, url, resolvedName);
-        if (isArchive) {
-            storeBoundedEntry(capturedArchives, url, resolvedName);
+        const dedupKey = groupId
+            ? "id:" + groupId
+            : (resolvedName ? "name:" + resolvedName.toLowerCase() : "url:" + buildUrlCanonicalKey(url));
+        const candidatePriority = priority || PRIORITY_MEDIA;
+        const existing = capturedAssets.get(dedupKey);
+        if (existing) {
+            const shouldUpgrade = candidatePriority > existing.priority
+                || (candidatePriority === existing.priority && normalizedSize > existing.size);
+            if (shouldUpgrade) {
+                existing.url = url;
+                existing.priority = candidatePriority;
+            }
+            if (!existing.name && resolvedName) {
+                existing.name = resolvedName;
+            }
+            if (normalizedSize > existing.size) {
+                existing.size = normalizedSize;
+            }
+            existing.isArchive = existing.isArchive || isArchive;
+            existing.isVideo = existing.isVideo || isVideo;
+            return;
         }
-        if (isVideo) {
-            storeBoundedEntry(capturedVideos, url, resolvedName);
+        if (capturedAssets.size >= MAX_CAPTURED_ITEMS) {
+            const oldestKey = capturedAssets.keys().next().value;
+            capturedAssets.delete(oldestKey);
         }
+        capturedAssets.set(dedupKey, {
+            url: url,
+            name: resolvedName,
+            priority: candidatePriority,
+            size: normalizedSize,
+            isArchive: isArchive,
+            isVideo: isVideo
+        });
     }
 
     function detectNodeKind(node) {
@@ -219,25 +261,38 @@
         return inheritedSize;
     }
 
-    function walkJsonPayload(node, inheritedName, inheritedSize, depth, visited) {
+    function resolveNodeGroupId(node, inheritedGroupId) {
+        if (typeof node.id === "string" && node.id.length >= 8 && node.kind && node.kind.indexOf("file") !== -1) {
+            return node.id;
+        }
+        if (typeof node.file_id === "string" && node.file_id.length >= 8) {
+            return node.file_id;
+        }
+        return inheritedGroupId;
+    }
+
+    function walkJsonPayload(node, inheritedName, inheritedSize, inheritedGroupId, depth, visited) {
         if (!node || typeof node !== "object" || depth > MAX_JSON_DEPTH || visited.has(node)) {
             return;
         }
         visited.add(node);
         if (Array.isArray(node)) {
             for (let i = 0; i < node.length; i++) {
-                walkJsonPayload(node[i], inheritedName, inheritedSize, depth + 1, visited);
+                walkJsonPayload(node[i], inheritedName, inheritedSize, inheritedGroupId, depth + 1, visited);
             }
             return;
         }
         const currentName = resolveNodeName(node, inheritedName);
         const currentSize = resolveNodeSize(node, inheritedSize);
+        const currentGroupId = resolveNodeGroupId(node, inheritedGroupId);
         const nodeKind = detectNodeKind(node);
         for (let i = 0; i < DIRECT_URL_KEYS.length; i++) {
-            const candidate = node[DIRECT_URL_KEYS[i]];
+            const keyName = DIRECT_URL_KEYS[i];
+            const candidate = node[keyName];
             if (typeof candidate === "string" && candidate.startsWith("http")) {
-                if (DIRECT_URL_KEYS[i] !== "url" || currentName !== "" || nodeKind !== "" || FILE_EXTENSION_PATTERN.test(candidate)) {
-                    recordCapturedAsset(candidate, currentName, nodeKind, currentSize);
+                if (keyName !== "url" || currentName !== "" || nodeKind !== "" || FILE_EXTENSION_PATTERN.test(candidate)) {
+                    const prio = (keyName === "web_content_link" || keyName === "download_url") ? PRIORITY_ORIGINAL : PRIORITY_LINK;
+                    recordCapturedAsset(candidate, currentName, nodeKind, currentSize, prio, currentGroupId);
                 }
             }
         }
@@ -246,7 +301,7 @@
             for (let i = 0; i < linkKeys.length; i++) {
                 const entry = node.links[linkKeys[i]];
                 if (entry && typeof entry.url === "string") {
-                    recordCapturedAsset(entry.url, currentName, nodeKind, resolveNodeSize(entry, currentSize));
+                    recordCapturedAsset(entry.url, currentName, nodeKind, resolveNodeSize(entry, currentSize), PRIORITY_LINK, currentGroupId);
                 }
             }
         }
@@ -255,7 +310,7 @@
                 const media = node.medias[i];
                 const mediaUrl = media && media.link && media.link.url;
                 if (typeof mediaUrl === "string") {
-                    recordCapturedAsset(mediaUrl, currentName, "video", resolveNodeSize(media, currentSize));
+                    recordCapturedAsset(mediaUrl, currentName, "video", resolveNodeSize(media, currentSize), PRIORITY_MEDIA, currentGroupId);
                 }
             }
         }
@@ -263,7 +318,7 @@
         for (let i = 0; i < keys.length; i++) {
             const val = node[keys[i]];
             if (val && typeof val === "object") {
-                walkJsonPayload(val, currentName, currentSize, depth + 1, visited);
+                walkJsonPayload(val, currentName, currentSize, currentGroupId, depth + 1, visited);
             }
         }
     }
@@ -278,7 +333,7 @@
         }
         try {
             const parsed = JSON.parse(trimmed);
-            walkJsonPayload(parsed, "", 0, 0, new WeakSet());
+            walkJsonPayload(parsed, "", 0, "", 0, new WeakSet());
         } catch (err) {
             return;
         }
@@ -311,7 +366,7 @@
                     if (pending && typeof pending.then === "function") {
                         pending.then(function(data) {
                             try {
-                                walkJsonPayload(data, "", 0, 0, new WeakSet());
+                                walkJsonPayload(data, "", 0, "", 0, new WeakSet());
                             } catch (err) {
                                 return;
                             }
@@ -339,7 +394,7 @@
                     this.addEventListener("load", function() {
                         try {
                             if (this.responseType === "json" && this.response) {
-                                walkJsonPayload(this.response, "", 0, 0, new WeakSet());
+                                walkJsonPayload(this.response, "", 0, "", 0, new WeakSet());
                             } else if (this.responseType === "" || this.responseType === "text") {
                                 inspectJsonText(this.responseText);
                             }
@@ -355,8 +410,8 @@
             const origClick = targetWin.HTMLAnchorElement.prototype.click;
             targetWin.HTMLAnchorElement.prototype.click = function() {
                 try {
-                    if (this.href && isValidDownloadUrl(this.href)) {
-                        recordCapturedAsset(this.href, this.download || "", "", 0);
+                    if (!isInternalDispatch && this.href && isValidDownloadUrl(this.href)) {
+                        recordCapturedAsset(this.href, this.download || "", "", 0, PRIORITY_LINK, "");
                     }
                 } catch (err) {
                     return origClick.apply(this, arguments);
@@ -368,8 +423,8 @@
             const origOpen = targetWin.open;
             targetWin.open = function(url) {
                 try {
-                    if (typeof url === "string" && isValidDownloadUrl(url)) {
-                        recordCapturedAsset(url, "", "", 0);
+                    if (!isInternalDispatch && typeof url === "string" && isValidDownloadUrl(url)) {
+                        recordCapturedAsset(url, "", "", 0, PRIORITY_LINK, "");
                     }
                 } catch (err) {
                     return origOpen.apply(this, arguments);
@@ -377,9 +432,29 @@
                 return origOpen.apply(this, arguments);
             };
         }
+        if (targetWin.history) {
+            if (typeof targetWin.history.pushState === "function") {
+                const origPush = targetWin.history.pushState;
+                targetWin.history.pushState = function() {
+                    const result = origPush.apply(this, arguments);
+                    resetCapturedAssetsIfRouteChanged();
+                    return result;
+                };
+            }
+            if (typeof targetWin.history.replaceState === "function") {
+                const origReplace = targetWin.history.replaceState;
+                targetWin.history.replaceState = function() {
+                    const result = origReplace.apply(this, arguments);
+                    resetCapturedAssetsIfRouteChanged();
+                    return result;
+                };
+            }
+        }
+        targetWin.addEventListener("popstate", resetCapturedAssetsIfRouteChanged);
     }
 
     function installAllHooks() {
+        lastRouteKey = window.location.pathname + window.location.search;
         installHooksOnTarget(window);
         if (typeof unsafeWindow !== "undefined" && unsafeWindow !== window) {
             installHooksOnTarget(unsafeWindow);
@@ -400,7 +475,7 @@
                 const scopes = [instance.setupState, instance.ctx, instance.data, instance.props, instance.$data, instance.$props];
                 for (let j = 0; j < scopes.length; j++) {
                     if (scopes[j] && typeof scopes[j] === "object") {
-                        walkJsonPayload(scopes[j], "", 0, 0, visited);
+                        walkJsonPayload(scopes[j], "", 0, "", 0, visited);
                     }
                 }
             }
@@ -419,7 +494,7 @@
                 const entry = entries[i];
                 const name = entry && entry.name;
                 if (typeof name === "string" && CDN_RESOURCE_PATTERN.test(name) && isValidDownloadUrl(name)) {
-                    recordCapturedAsset(name, "", "", entry.encodedBodySize || entry.transferSize || 0);
+                    recordCapturedAsset(name, "", "", entry.encodedBodySize || entry.transferSize || 0, PRIORITY_MEDIA, "");
                 }
             }
         } catch (err) {
@@ -428,6 +503,7 @@
     }
 
     function harvestRuntimeState() {
+        resetCapturedAssetsIfRouteChanged();
         scanVueComponentState();
         scanPerformanceEntries();
     }
@@ -535,6 +611,7 @@
         anchor.rel = "noreferrer noopener";
         anchor.style.display = "none";
         document.body.appendChild(anchor);
+        isInternalDispatch = true;
         try {
             anchor.click();
         } catch (err) {
@@ -544,6 +621,7 @@
                 window.open(url, "_blank", "noreferrer,noopener");
             }
         } finally {
+            isInternalDispatch = false;
             document.body.removeChild(anchor);
             activeDownloads.delete(url);
         }
@@ -644,7 +722,7 @@
         }
     }
 
-    function triggerDownload(url, suggestedName) {
+    function executeDownload(url, finalName) {
         if (!isValidDownloadUrl(url) || isDownloadLocked(url)) {
             return;
         }
@@ -652,19 +730,111 @@
             alert("This video uses a streaming blob URL that cannot be saved directly. Play or click Download on the file first, then retry.");
             return;
         }
-        const inputName = prompt("Download?\n", suggestedName);
-        if (!inputName || !inputName.trim()) {
-            return;
-        }
-        const finalName = sanitizeFilename(inputName, suggestedName);
+        const safeName = sanitizeFilename(finalName, DEFAULT_FILE_NAME);
         activeDownloads.set(url, Date.now());
         probeUrlByteSize(url).then(function(byteSize) {
             if (byteSize >= LARGE_FILE_THRESHOLD_BYTES) {
-                triggerNativeStreamDownload(url, finalName);
+                triggerNativeStreamDownload(url, safeName);
                 return;
             }
-            startManagedDownload(url, finalName);
+            startManagedDownload(url, safeName);
         });
+    }
+
+    function parseSelectionIndices(rawChoice, maxCount) {
+        const trimmed = rawChoice.trim().toLowerCase();
+        if (trimmed === "all" || trimmed === "*") {
+            const all = [];
+            for (let i = 0; i < maxCount; i++) {
+                all.push(i);
+            }
+            return all;
+        }
+        const chosen = new Set();
+        const tokens = trimmed.split(/[\s,;]+/);
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (!token) {
+                continue;
+            }
+            const rangeParts = token.split("-");
+            if (rangeParts.length === 2) {
+                const start = parseInt(rangeParts[0], 10);
+                const end = parseInt(rangeParts[1], 10);
+                if (Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= start) {
+                    const upper = Math.min(end, maxCount);
+                    for (let n = start; n <= upper; n++) {
+                        chosen.add(n - 1);
+                    }
+                }
+                continue;
+            }
+            const num = parseInt(token, 10);
+            if (Number.isInteger(num) && num >= 1 && num <= maxCount) {
+                chosen.add(num - 1);
+            }
+        }
+        return Array.from(chosen);
+    }
+
+    function promptAndDispatchItems(items, cb) {
+        if (!items || items.length === 0 || isPromptActive) {
+            return;
+        }
+        isPromptActive = true;
+        try {
+            if (items.length === 1) {
+                const single = items[0];
+                const inputName = prompt("Download?\n", single.name);
+                if (inputName && inputName.trim()) {
+                    cb(single.url, sanitizeFilename(inputName, single.name));
+                }
+                return;
+            }
+            const previewCount = Math.min(items.length, MAX_LIST_PREVIEW_ITEMS);
+            const lines = [];
+            for (let i = 0; i < previewCount; i++) {
+                lines.push((i + 1) + ". " + items[i].name);
+            }
+            if (items.length > previewCount) {
+                lines.push("... +" + (items.length - previewCount) + " more");
+            }
+            const header = "Found " + items.length + " files. Enter 'all', numbers (e.g. 1,3 or 1-3), or Cancel:\n\n" + lines.join("\n");
+            const answer = prompt(header, "all");
+            if (!answer || !answer.trim()) {
+                return;
+            }
+            const indices = parseSelectionIndices(answer, items.length);
+            for (let i = 0; i < indices.length; i++) {
+                const item = items[indices[i]];
+                cb(item.url, item.name);
+            }
+        } finally {
+            isPromptActive = false;
+        }
+    }
+
+    function buildResolvedItems(entries, fallbackName) {
+        const pageTitleName = getFilename("", true);
+        const rawItems = [];
+        const nameCounts = new Map();
+        entries.forEach(function(capturedName, url) {
+            const resolved = sanitizeFilename(capturedName || pageTitleName || extractNameFromUrl(url, fallbackName), fallbackName);
+            rawItems.push({ url: url, name: resolved });
+            const lower = resolved.toLowerCase();
+            nameCounts.set(lower, (nameCounts.get(lower) || 0) + 1);
+        });
+        const nameSeen = new Map();
+        for (let i = 0; i < rawItems.length; i++) {
+            const lower = rawItems[i].name.toLowerCase();
+            const totalSame = nameCounts.get(lower) || 1;
+            if (totalSame > 1) {
+                const seenIndex = nameSeen.get(lower) || 0;
+                nameSeen.set(lower, seenIndex + 1);
+                rawItems[i].name = appendIndexToFilename(rawItems[i].name, seenIndex, totalSame);
+            }
+        }
+        return rawItems;
     }
 
     function findVideos(cb) {
@@ -672,21 +842,25 @@
             harvestRuntimeState();
             const entries = new Map();
             let sawBlobOnly = false;
-            capturedVideos.forEach(function(name, url) {
-                entries.set(url, name);
+            capturedAssets.forEach(function(asset) {
+                if (asset.isVideo) {
+                    entries.set(asset.url, asset.name);
+                }
             });
-            const mediaNodes = queryAllDeep("video, video source");
-            for (let i = 0; i < mediaNodes.length; i++) {
-                const src = mediaNodes[i].currentSrc || mediaNodes[i].src || "";
-                if (!isValidDownloadUrl(src)) {
-                    continue;
-                }
-                if (src.startsWith("blob:")) {
-                    sawBlobOnly = true;
-                    continue;
-                }
-                if (!entries.has(src)) {
-                    entries.set(src, "");
+            if (entries.size === 0) {
+                const mediaNodes = queryAllDeep("video, video source");
+                for (let i = 0; i < mediaNodes.length; i++) {
+                    const src = mediaNodes[i].currentSrc || mediaNodes[i].src || "";
+                    if (!isValidDownloadUrl(src)) {
+                        continue;
+                    }
+                    if (src.startsWith("blob:")) {
+                        sawBlobOnly = true;
+                        continue;
+                    }
+                    if (!entries.has(src)) {
+                        entries.set(src, "");
+                    }
                 }
             }
             if (entries.size === 0) {
@@ -695,14 +869,8 @@
                     : "Can't find any Video Element");
                 return;
             }
-            const pageTitleName = getFilename(DEFAULT_VIDEO_NAME, true);
-            let idx = 0;
-            const total = entries.size;
-            entries.forEach(function(capturedName, url) {
-                const base = capturedName || extractNameFromUrl(url, pageTitleName);
-                cb(url, appendIndexToFilename(base, idx, total));
-                idx++;
-            });
+            const items = buildResolvedItems(entries, DEFAULT_VIDEO_NAME);
+            promptAndDispatchItems(items, cb);
         } catch (err) {
             alert("Video detection error: " + (err && err.message ? err.message : "unknown"));
         }
@@ -744,27 +912,22 @@
     function collectFileEntries() {
         harvestRuntimeState();
         const entries = new Map();
-        capturedFiles.forEach(function(name, url) {
-            entries.set(url, name);
+        const seenNames = new Set();
+        capturedAssets.forEach(function(asset) {
+            entries.set(asset.url, asset.name);
+            if (asset.name) {
+                seenNames.add(asset.name.toLowerCase());
+            }
         });
         const domUrls = collectCandidateFileUrls();
         for (let i = 0; i < domUrls.length; i++) {
-            if (!entries.has(domUrls[i])) {
-                entries.set(domUrls[i], "");
+            const domUrl = domUrls[i];
+            const domName = extractNameFromUrl(domUrl, "");
+            if (!entries.has(domUrl) && (!domName || !seenNames.has(domName.toLowerCase()))) {
+                entries.set(domUrl, domName);
             }
         }
         return entries;
-    }
-
-    function dispatchEntries(entries, fallbackName, cb) {
-        const pageTitleName = getFilename("", true);
-        let idx = 0;
-        const total = entries.size;
-        entries.forEach(function(capturedName, url) {
-            const base = capturedName || pageTitleName || extractNameFromUrl(url, fallbackName);
-            cb(url, appendIndexToFilename(base, idx, total));
-            idx++;
-        });
     }
 
     function findFiles(cb, isRetry) {
@@ -780,7 +943,8 @@
                 alert("Can't find any downloadable files. Select or click Download on the file in Mypikpak first, then run Detect Files again.");
                 return;
             }
-            dispatchEntries(entries, DEFAULT_FILE_NAME, cb);
+            const items = buildResolvedItems(entries, DEFAULT_FILE_NAME);
+            promptAndDispatchItems(items, cb);
         } catch (err) {
             alert("File detection error: " + (err && err.message ? err.message : "unknown"));
         }
@@ -816,20 +980,21 @@
     function collectArchiveEntries(hasArchiveTitle) {
         harvestRuntimeState();
         const entries = new Map();
-        capturedArchives.forEach(function(name, url) {
-            entries.set(url, name);
-        });
-        if (entries.size === 0 && hasArchiveTitle) {
-            capturedFiles.forEach(function(name, url) {
-                if (!name || ARCHIVE_NAME_PATTERN.test(name)) {
-                    entries.set(url, name);
+        const seenNames = new Set();
+        capturedAssets.forEach(function(asset) {
+            if (asset.isArchive || (hasArchiveTitle && !asset.name)) {
+                entries.set(asset.url, asset.name);
+                if (asset.name) {
+                    seenNames.add(asset.name.toLowerCase());
                 }
-            });
-        }
+            }
+        });
         const domUrls = collectCandidateArchiveUrls(hasArchiveTitle);
         for (let i = 0; i < domUrls.length; i++) {
-            if (!entries.has(domUrls[i])) {
-                entries.set(domUrls[i], "");
+            const domUrl = domUrls[i];
+            const domName = extractNameFromUrl(domUrl, "");
+            if (!entries.has(domUrl) && (!domName || !seenNames.has(domName.toLowerCase()))) {
+                entries.set(domUrl, domName);
             }
         }
         return entries;
@@ -850,13 +1015,8 @@
                 alert("Can't find any archive files (.zip/.rar/.7z). Open or click Download on the archive in Mypikpak first, then run Detect Archives again.");
                 return;
             }
-            let idx = 0;
-            const total = entries.size;
-            entries.forEach(function(capturedName, url) {
-                const base = capturedName || (hasArchiveTitle ? pageTitleName : extractNameFromUrl(url, DEFAULT_ARCHIVE_NAME));
-                cb(url, appendIndexToFilename(base, idx, total));
-                idx++;
-            });
+            const items = buildResolvedItems(entries, hasArchiveTitle ? pageTitleName : DEFAULT_ARCHIVE_NAME);
+            promptAndDispatchItems(items, cb);
         } catch (err) {
             alert("Archive detection error: " + (err && err.message ? err.message : "unknown"));
         }
@@ -865,14 +1025,14 @@
     installAllHooks();
 
     GM_registerMenuCommand("Detect Videos", function() {
-        findVideos(triggerDownload);
+        findVideos(executeDownload);
     }, "d");
 
     GM_registerMenuCommand("Detect Files", function() {
-        findFiles(triggerDownload);
+        findFiles(executeDownload);
     }, "f");
 
     GM_registerMenuCommand("Detect Archives", function() {
-        findArchives(triggerDownload);
+        findArchives(executeDownload);
     }, "a");
 })();
