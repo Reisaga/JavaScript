@@ -2,7 +2,7 @@
 // @name         Mypikpak Video, File & Archive Download
 // @name:zh      Mypikpak Download
 // @namespace    https://github.com/Reisaga/JavaScript/blob/main/mypikpak.js
-// @author       hugeWrongMistake
+// @author       Reisaga
 // @version      2026-12-16
 // @description  A Tampermonkey script for downloading videos, files, and archives from mypikpak.
 // @description:zh Mypikpak Tampermonkey
@@ -582,4 +582,297 @@
         });
     }
 
-    function startManagedDownload(url
+    function startManagedDownload(url, finalName) {
+        let handedOff = false;
+        let dlControl = null;
+        let stallTimer = null;
+
+        function clearStallTimer() {
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
+        }
+
+        function handoffToNativeStream() {
+            if (handedOff) {
+                return;
+            }
+            handedOff = true;
+            clearStallTimer();
+            if (dlControl && typeof dlControl.abort === "function") {
+                try {
+                    dlControl.abort();
+                } catch (err) {
+                    return;
+                }
+            }
+            triggerNativeStreamDownload(url, finalName);
+        }
+
+        function resetStallTimer() {
+            clearStallTimer();
+            stallTimer = setTimeout(handoffToNativeStream, DOWNLOAD_STALL_TIMEOUT_MS);
+        }
+
+        resetStallTimer();
+        try {
+            dlControl = GM_download({
+                url: url,
+                name: finalName,
+                saveAs: true,
+                onprogress: function(progress) {
+                    if (handedOff) {
+                        return;
+                    }
+                    resetStallTimer();
+                    const totalBytes = normalizeByteSize(progress && (progress.total || progress.totalSize));
+                    if (totalBytes >= LARGE_FILE_THRESHOLD_BYTES) {
+                        recordUrlSize(url, totalBytes);
+                        handoffToNativeStream();
+                    }
+                },
+                onload: function() {
+                    clearStallTimer();
+                    activeDownloads.delete(url);
+                },
+                onerror: handoffToNativeStream,
+                ontimeout: handoffToNativeStream
+            });
+        } catch (err) {
+            handoffToNativeStream();
+        }
+    }
+
+    function triggerDownload(url, suggestedName) {
+        if (!isValidDownloadUrl(url) || isDownloadLocked(url)) {
+            return;
+        }
+        if (url.startsWith("blob:")) {
+            alert("This video uses a streaming blob URL that cannot be saved directly. Play or click Download on the file first, then retry.");
+            return;
+        }
+        const inputName = prompt("Download?\n", suggestedName);
+        if (!inputName || !inputName.trim()) {
+            return;
+        }
+        const finalName = sanitizeFilename(inputName, suggestedName);
+        activeDownloads.set(url, Date.now());
+        probeUrlByteSize(url).then(function(byteSize) {
+            if (byteSize >= LARGE_FILE_THRESHOLD_BYTES) {
+                triggerNativeStreamDownload(url, finalName);
+                return;
+            }
+            startManagedDownload(url, finalName);
+        });
+    }
+
+    function findVideos(cb) {
+        try {
+            harvestRuntimeState();
+            const entries = new Map();
+            let sawBlobOnly = false;
+            capturedVideos.forEach(function(name, url) {
+                entries.set(url, name);
+            });
+            const mediaNodes = queryAllDeep("video, video source");
+            for (let i = 0; i < mediaNodes.length; i++) {
+                const src = mediaNodes[i].currentSrc || mediaNodes[i].src || "";
+                if (!isValidDownloadUrl(src)) {
+                    continue;
+                }
+                if (src.startsWith("blob:")) {
+                    sawBlobOnly = true;
+                    continue;
+                }
+                if (!entries.has(src)) {
+                    entries.set(src, "");
+                }
+            }
+            if (entries.size === 0) {
+                alert(sawBlobOnly
+                    ? "Video is using a protected MSE stream. Click Download on the page once so the direct link can be captured, then retry."
+                    : "Can't find any Video Element");
+                return;
+            }
+            const pageTitleName = getFilename(DEFAULT_VIDEO_NAME, true);
+            let idx = 0;
+            const total = entries.size;
+            entries.forEach(function(capturedName, url) {
+                const base = capturedName || extractNameFromUrl(url, pageTitleName);
+                cb(url, appendIndexToFilename(base, idx, total));
+                idx++;
+            });
+        } catch (err) {
+            alert("Video detection error: " + (err && err.message ? err.message : "unknown"));
+        }
+    }
+
+    function collectCandidateFileUrls() {
+        const urls = new Set();
+        const nodes = queryAllDeep("video, audio, source, a[download], a[href], img, [data-download-url], [data-url], [data-href]");
+        for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            const tag = node.tagName;
+            if (tag === "IMG") {
+                const isPreviewSize = node.naturalWidth >= MIN_PREVIEW_DIMENSION || node.naturalHeight >= MIN_PREVIEW_DIMENSION;
+                const imgSrc = node.currentSrc || node.src;
+                if (isPreviewSize && isValidDownloadUrl(imgSrc) && !imgSrc.startsWith("blob:")) {
+                    urls.add(imgSrc);
+                }
+                continue;
+            }
+            if (tag === "VIDEO" || tag === "AUDIO" || tag === "SOURCE") {
+                const mediaSrc = node.currentSrc || node.src;
+                if (isValidDownloadUrl(mediaSrc) && !mediaSrc.startsWith("blob:")) {
+                    urls.add(mediaSrc);
+                }
+                continue;
+            }
+            const candidateUrl = getNodeCandidateUrl(node);
+            if (!isValidDownloadUrl(candidateUrl) || candidateUrl.startsWith("blob:")) {
+                continue;
+            }
+            const extractedName = extractNameFromUrl(candidateUrl, "");
+            if (node.hasAttribute("download") || FILE_EXTENSION_PATTERN.test(candidateUrl) || extractedName !== "") {
+                urls.add(candidateUrl);
+            }
+        }
+        return Array.from(urls);
+    }
+
+    function collectFileEntries() {
+        harvestRuntimeState();
+        const entries = new Map();
+        capturedFiles.forEach(function(name, url) {
+            entries.set(url, name);
+        });
+        const domUrls = collectCandidateFileUrls();
+        for (let i = 0; i < domUrls.length; i++) {
+            if (!entries.has(domUrls[i])) {
+                entries.set(domUrls[i], "");
+            }
+        }
+        return entries;
+    }
+
+    function dispatchEntries(entries, fallbackName, cb) {
+        const pageTitleName = getFilename("", true);
+        let idx = 0;
+        const total = entries.size;
+        entries.forEach(function(capturedName, url) {
+            const base = capturedName || pageTitleName || extractNameFromUrl(url, fallbackName);
+            cb(url, appendIndexToFilename(base, idx, total));
+            idx++;
+        });
+    }
+
+    function findFiles(cb, isRetry) {
+        try {
+            const entries = collectFileEntries();
+            if (entries.size === 0) {
+                if (!isRetry && triggerSinglePageDownloadButton()) {
+                    setTimeout(function() {
+                        findFiles(cb, true);
+                    }, LAZY_FETCH_WAIT_MS);
+                    return;
+                }
+                alert("Can't find any downloadable files. Select or click Download on the file in Mypikpak first, then run Detect Files again.");
+                return;
+            }
+            dispatchEntries(entries, DEFAULT_FILE_NAME, cb);
+        } catch (err) {
+            alert("File detection error: " + (err && err.message ? err.message : "unknown"));
+        }
+    }
+
+    function collectCandidateArchiveUrls(hasArchiveTitle) {
+        const urls = new Set();
+        const fallbackUrls = new Set();
+        const nodes = queryAllDeep("a[href], a[download], [data-download-url], [data-url], [data-href], [data-src]");
+        for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            const candidateUrl = getNodeCandidateUrl(node);
+            if (!isValidDownloadUrl(candidateUrl) || candidateUrl.startsWith("blob:")) {
+                continue;
+            }
+            const downloadAttr = node.getAttribute("download") || "";
+            const labelText = (node.textContent || "").trim();
+            const extractedName = extractNameFromUrl(candidateUrl, "");
+            if (ARCHIVE_EXTENSION_PATTERN.test(candidateUrl)
+                || ARCHIVE_NAME_PATTERN.test(downloadAttr)
+                || ARCHIVE_NAME_PATTERN.test(labelText)
+                || ARCHIVE_NAME_PATTERN.test(extractedName)) {
+                urls.add(candidateUrl);
+                continue;
+            }
+            if (hasArchiveTitle && (node.hasAttribute("download") || node.hasAttribute("data-download-url") || node.hasAttribute("data-url"))) {
+                fallbackUrls.add(candidateUrl);
+            }
+        }
+        return urls.size > 0 ? Array.from(urls) : Array.from(fallbackUrls);
+    }
+
+    function collectArchiveEntries(hasArchiveTitle) {
+        harvestRuntimeState();
+        const entries = new Map();
+        capturedArchives.forEach(function(name, url) {
+            entries.set(url, name);
+        });
+        if (entries.size === 0 && hasArchiveTitle) {
+            capturedFiles.forEach(function(name, url) {
+                if (!name || ARCHIVE_NAME_PATTERN.test(name)) {
+                    entries.set(url, name);
+                }
+            });
+        }
+        const domUrls = collectCandidateArchiveUrls(hasArchiveTitle);
+        for (let i = 0; i < domUrls.length; i++) {
+            if (!entries.has(domUrls[i])) {
+                entries.set(domUrls[i], "");
+            }
+        }
+        return entries;
+    }
+
+    function findArchives(cb, isRetry) {
+        try {
+            const pageTitleName = getFilename("", true);
+            const hasArchiveTitle = ARCHIVE_NAME_PATTERN.test(pageTitleName);
+            const entries = collectArchiveEntries(hasArchiveTitle);
+            if (entries.size === 0) {
+                if (!isRetry && triggerSinglePageDownloadButton()) {
+                    setTimeout(function() {
+                        findArchives(cb, true);
+                    }, LAZY_FETCH_WAIT_MS);
+                    return;
+                }
+                alert("Can't find any archive files (.zip/.rar/.7z). Open or click Download on the archive in Mypikpak first, then run Detect Archives again.");
+                return;
+            }
+            let idx = 0;
+            const total = entries.size;
+            entries.forEach(function(capturedName, url) {
+                const base = capturedName || (hasArchiveTitle ? pageTitleName : extractNameFromUrl(url, DEFAULT_ARCHIVE_NAME));
+                cb(url, appendIndexToFilename(base, idx, total));
+                idx++;
+            });
+        } catch (err) {
+            alert("Archive detection error: " + (err && err.message ? err.message : "unknown"));
+        }
+    }
+
+    installAllHooks();
+
+    GM_registerMenuCommand("Detect Videos", function() {
+        findVideos(triggerDownload);
+    }, "d");
+
+    GM_registerMenuCommand("Detect Files", function() {
+        findFiles(triggerDownload);
+    }, "f");
+
+    GM_registerMenuCommand("Detect Archives", function() {
+        findArchives(triggerDownload);
+    }, "a");
+})();
