@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Mypikpak Video, File & Archive Download
-// @name:zh      Mypikpak视频、文件与压缩包下载器
+// @name:zh      Mypikpak Download
 // @namespace    https://github.com/Reisaga/JavaScript/blob/main/mypikpak.js
 // @author       hugeWrongMistake
 // @version      2026-12-16
 // @description  A Tampermonkey script for downloading videos, files, and archives from mypikpak.
-// @description:zh 从Mypikpak下载视频、文件和压缩包的Tampermonkey脚本
+// @description:zh Mypikpak Tampermonkey
 // @match        https://mypikpak.com/*
 // @match        https://*.mypikpak.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=mypikpak.com
@@ -30,6 +30,9 @@
     const MAX_CAPTURED_ITEMS = 120;
     const MAX_JSON_DEPTH = 12;
     const MAX_VUE_NODES = 150;
+    const LARGE_FILE_THRESHOLD_BYTES = 512 * 1024 * 1024;
+    const PROBE_TIMEOUT_MS = 4000;
+    const DOWNLOAD_STALL_TIMEOUT_MS = 20000;
     const ACTIVE_DOWNLOAD_TTL_MS = 30000;
     const LAZY_FETCH_WAIT_MS = 1400;
     const INVALID_FILENAME_PATTERN = /[\\/:*?"<>|\r\n\t]+/g;
@@ -53,6 +56,7 @@
     const capturedVideos = new Map();
     const capturedArchives = new Map();
     const capturedFiles = new Map();
+    const knownUrlSizes = new Map();
     const hookedXhrs = new WeakSet();
 
     function sanitizeFilename(rawName, fallback) {
@@ -123,6 +127,19 @@
         return `${filename.slice(0, match.index)}_${index + 1}${match[1]}`;
     }
 
+    function normalizeByteSize(rawSize) {
+        if (typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0) {
+            return rawSize;
+        }
+        if (typeof rawSize === "string" && rawSize.trim()) {
+            const parsed = Number(rawSize);
+            if (Number.isFinite(parsed) && parsed > 0) {
+                return parsed;
+            }
+        }
+        return 0;
+    }
+
     function storeBoundedEntry(map, url, name) {
         if (!isValidDownloadUrl(url) || url.startsWith("blob:")) {
             return;
@@ -137,10 +154,23 @@
         }
     }
 
-    function recordCapturedAsset(url, rawName, hintKind) {
+    function recordUrlSize(url, byteSize) {
+        const size = normalizeByteSize(byteSize);
+        if (size <= 0 || !isValidDownloadUrl(url)) {
+            return;
+        }
+        if (!knownUrlSizes.has(url) && knownUrlSizes.size >= MAX_CAPTURED_ITEMS * 2) {
+            const oldestKey = knownUrlSizes.keys().next().value;
+            knownUrlSizes.delete(oldestKey);
+        }
+        knownUrlSizes.set(url, size);
+    }
+
+    function recordCapturedAsset(url, rawName, hintKind, byteSize) {
         if (!isValidDownloadUrl(url) || url.startsWith("blob:")) {
             return;
         }
+        recordUrlSize(url, byteSize);
         const resolvedName = sanitizeFilename(rawName || extractNameFromUrl(url, ""), "");
         const isArchive = hintKind === "archive"
             || (resolvedName !== "" && ARCHIVE_NAME_PATTERN.test(resolvedName))
@@ -178,24 +208,36 @@
         return inheritedName;
     }
 
-    function walkJsonPayload(node, inheritedName, depth, visited) {
+    function resolveNodeSize(node, inheritedSize) {
+        const candidates = [node.size, node.file_size, node.fileSize, node.content_length];
+        for (let i = 0; i < candidates.length; i++) {
+            const size = normalizeByteSize(candidates[i]);
+            if (size > 0) {
+                return size;
+            }
+        }
+        return inheritedSize;
+    }
+
+    function walkJsonPayload(node, inheritedName, inheritedSize, depth, visited) {
         if (!node || typeof node !== "object" || depth > MAX_JSON_DEPTH || visited.has(node)) {
             return;
         }
         visited.add(node);
         if (Array.isArray(node)) {
             for (let i = 0; i < node.length; i++) {
-                walkJsonPayload(node[i], inheritedName, depth + 1, visited);
+                walkJsonPayload(node[i], inheritedName, inheritedSize, depth + 1, visited);
             }
             return;
         }
         const currentName = resolveNodeName(node, inheritedName);
+        const currentSize = resolveNodeSize(node, inheritedSize);
         const nodeKind = detectNodeKind(node);
         for (let i = 0; i < DIRECT_URL_KEYS.length; i++) {
             const candidate = node[DIRECT_URL_KEYS[i]];
             if (typeof candidate === "string" && candidate.startsWith("http")) {
                 if (DIRECT_URL_KEYS[i] !== "url" || currentName !== "" || nodeKind !== "" || FILE_EXTENSION_PATTERN.test(candidate)) {
-                    recordCapturedAsset(candidate, currentName, nodeKind);
+                    recordCapturedAsset(candidate, currentName, nodeKind, currentSize);
                 }
             }
         }
@@ -204,7 +246,7 @@
             for (let i = 0; i < linkKeys.length; i++) {
                 const entry = node.links[linkKeys[i]];
                 if (entry && typeof entry.url === "string") {
-                    recordCapturedAsset(entry.url, currentName, nodeKind);
+                    recordCapturedAsset(entry.url, currentName, nodeKind, resolveNodeSize(entry, currentSize));
                 }
             }
         }
@@ -213,7 +255,7 @@
                 const media = node.medias[i];
                 const mediaUrl = media && media.link && media.link.url;
                 if (typeof mediaUrl === "string") {
-                    recordCapturedAsset(mediaUrl, currentName, "video");
+                    recordCapturedAsset(mediaUrl, currentName, "video", resolveNodeSize(media, currentSize));
                 }
             }
         }
@@ -221,7 +263,7 @@
         for (let i = 0; i < keys.length; i++) {
             const val = node[keys[i]];
             if (val && typeof val === "object") {
-                walkJsonPayload(val, currentName, depth + 1, visited);
+                walkJsonPayload(val, currentName, currentSize, depth + 1, visited);
             }
         }
     }
@@ -236,7 +278,7 @@
         }
         try {
             const parsed = JSON.parse(trimmed);
-            walkJsonPayload(parsed, "", 0, new WeakSet());
+            walkJsonPayload(parsed, "", 0, 0, new WeakSet());
         } catch (err) {
             return;
         }
@@ -269,7 +311,7 @@
                     if (pending && typeof pending.then === "function") {
                         pending.then(function(data) {
                             try {
-                                walkJsonPayload(data, "", 0, new WeakSet());
+                                walkJsonPayload(data, "", 0, 0, new WeakSet());
                             } catch (err) {
                                 return;
                             }
@@ -297,7 +339,7 @@
                     this.addEventListener("load", function() {
                         try {
                             if (this.responseType === "json" && this.response) {
-                                walkJsonPayload(this.response, "", 0, new WeakSet());
+                                walkJsonPayload(this.response, "", 0, 0, new WeakSet());
                             } else if (this.responseType === "" || this.responseType === "text") {
                                 inspectJsonText(this.responseText);
                             }
@@ -314,7 +356,7 @@
             targetWin.HTMLAnchorElement.prototype.click = function() {
                 try {
                     if (this.href && isValidDownloadUrl(this.href)) {
-                        recordCapturedAsset(this.href, this.download || "", "");
+                        recordCapturedAsset(this.href, this.download || "", "", 0);
                     }
                 } catch (err) {
                     return origClick.apply(this, arguments);
@@ -327,7 +369,7 @@
             targetWin.open = function(url) {
                 try {
                     if (typeof url === "string" && isValidDownloadUrl(url)) {
-                        recordCapturedAsset(url, "", "");
+                        recordCapturedAsset(url, "", "", 0);
                     }
                 } catch (err) {
                     return origOpen.apply(this, arguments);
@@ -358,7 +400,7 @@
                 const scopes = [instance.setupState, instance.ctx, instance.data, instance.props, instance.$data, instance.$props];
                 for (let j = 0; j < scopes.length; j++) {
                     if (scopes[j] && typeof scopes[j] === "object") {
-                        walkJsonPayload(scopes[j], "", 0, visited);
+                        walkJsonPayload(scopes[j], "", 0, 0, visited);
                     }
                 }
             }
@@ -374,9 +416,10 @@
             }
             const entries = window.performance.getEntriesByType("resource");
             for (let i = 0; i < entries.length; i++) {
-                const name = entries[i] && entries[i].name;
+                const entry = entries[i];
+                const name = entry && entry.name;
                 if (typeof name === "string" && CDN_RESOURCE_PATTERN.test(name) && isValidDownloadUrl(name)) {
-                    recordCapturedAsset(name, "", "");
+                    recordCapturedAsset(name, "", "", entry.encodedBodySize || entry.transferSize || 0);
                 }
             }
         } catch (err) {
@@ -484,12 +527,12 @@
         return true;
     }
 
-    function triggerBrowserFallbackDownload(url, filename) {
+    function triggerNativeStreamDownload(url, filename) {
         const anchor = document.createElement("a");
         anchor.href = url;
         anchor.download = filename;
         anchor.target = "_blank";
-        anchor.rel = "noopener noreferrer";
+        anchor.rel = "noreferrer noopener";
         anchor.style.display = "none";
         document.body.appendChild(anchor);
         try {
@@ -498,7 +541,7 @@
             if (typeof GM_openInTab === "function") {
                 GM_openInTab(url, { active: false, insert: true });
             } else {
-                window.open(url, "_blank", "noopener,noreferrer");
+                window.open(url, "_blank", "noreferrer,noopener");
             }
         } finally {
             document.body.removeChild(anchor);
@@ -506,246 +549,37 @@
         }
     }
 
-    function triggerDownload(url, suggestedName) {
-        if (!isValidDownloadUrl(url) || isDownloadLocked(url)) {
-            return;
+    function probeUrlByteSize(url) {
+        const cached = knownUrlSizes.get(url) || 0;
+        if (cached > 0) {
+            return Promise.resolve(cached);
         }
-        if (url.startsWith("blob:")) {
-            alert("This video uses a streaming blob URL that cannot be saved directly. Play or click Download on the file first, then retry.");
-            return;
+        if (typeof fetch !== "function") {
+            return Promise.resolve(0);
         }
-        const inputName = prompt("Download?\n", suggestedName);
-        if (!inputName || !inputName.trim()) {
-            return;
-        }
-        const finalName = sanitizeFilename(inputName, suggestedName);
-        activeDownloads.set(url, Date.now());
-        try {
-            GM_download({
-                url: url,
-                name: finalName,
-                saveAs: true,
-                onload: function() {
-                    activeDownloads.delete(url);
-                },
-                onerror: function() {
-                    triggerBrowserFallbackDownload(url, finalName);
-                },
-                ontimeout: function() {
-                    triggerBrowserFallbackDownload(url, finalName);
-                }
-            });
-        } catch (err) {
-            triggerBrowserFallbackDownload(url, finalName);
-        }
-    }
-
-    function findVideos(cb) {
-        try {
-            harvestRuntimeState();
-            const entries = new Map();
-            let sawBlobOnly = false;
-            capturedVideos.forEach(function(name, url) {
-                entries.set(url, name);
-            });
-            const mediaNodes = queryAllDeep("video, video source");
-            for (let i = 0; i < mediaNodes.length; i++) {
-                const src = mediaNodes[i].currentSrc || mediaNodes[i].src || "";
-                if (!isValidDownloadUrl(src)) {
-                    continue;
-                }
-                if (src.startsWith("blob:")) {
-                    sawBlobOnly = true;
-                    continue;
-                }
-                if (!entries.has(src)) {
-                    entries.set(src, "");
-                }
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timerId = controller ? setTimeout(function() {
+            controller.abort();
+        }, PROBE_TIMEOUT_MS) : 0;
+        return fetch(url, {
+            method: "HEAD",
+            credentials: "omit",
+            signal: controller ? controller.signal : undefined
+        }).then(function(response) {
+            if (timerId) {
+                clearTimeout(timerId);
             }
-            if (entries.size === 0) {
-                alert(sawBlobOnly
-                    ? "Video is using a protected MSE stream. Click Download on the page once so the direct link can be captured, then retry."
-                    : "Can't find any Video Element");
-                return;
+            const contentLength = normalizeByteSize(response.headers && response.headers.get("content-length"));
+            if (contentLength > 0) {
+                recordUrlSize(url, contentLength);
             }
-            const pageTitleName = getFilename(DEFAULT_VIDEO_NAME, true);
-            let idx = 0;
-            const total = entries.size;
-            entries.forEach(function(capturedName, url) {
-                const base = capturedName || extractNameFromUrl(url, pageTitleName);
-                cb(url, appendIndexToFilename(base, idx, total));
-                idx++;
-            });
-        } catch (err) {
-            alert("Video detection error: " + (err && err.message ? err.message : "unknown"));
-        }
-    }
-
-    function collectCandidateFileUrls() {
-        const urls = new Set();
-        const nodes = queryAllDeep("video, audio, source, a[download], a[href], img, [data-download-url], [data-url], [data-href]");
-        for (let i = 0; i < nodes.length; i++) {
-            const node = nodes[i];
-            const tag = node.tagName;
-            if (tag === "IMG") {
-                const isPreviewSize = node.naturalWidth >= MIN_PREVIEW_DIMENSION || node.naturalHeight >= MIN_PREVIEW_DIMENSION;
-                const imgSrc = node.currentSrc || node.src;
-                if (isPreviewSize && isValidDownloadUrl(imgSrc) && !imgSrc.startsWith("blob:")) {
-                    urls.add(imgSrc);
-                }
-                continue;
+            return contentLength;
+        }).catch(function() {
+            if (timerId) {
+                clearTimeout(timerId);
             }
-            if (tag === "VIDEO" || tag === "AUDIO" || tag === "SOURCE") {
-                const mediaSrc = node.currentSrc || node.src;
-                if (isValidDownloadUrl(mediaSrc) && !mediaSrc.startsWith("blob:")) {
-                    urls.add(mediaSrc);
-                }
-                continue;
-            }
-            const candidateUrl = getNodeCandidateUrl(node);
-            if (!isValidDownloadUrl(candidateUrl) || candidateUrl.startsWith("blob:")) {
-                continue;
-            }
-            const extractedName = extractNameFromUrl(candidateUrl, "");
-            if (node.hasAttribute("download") || FILE_EXTENSION_PATTERN.test(candidateUrl) || extractedName !== "") {
-                urls.add(candidateUrl);
-            }
-        }
-        return Array.from(urls);
-    }
-
-    function collectFileEntries() {
-        harvestRuntimeState();
-        const entries = new Map();
-        capturedFiles.forEach(function(name, url) {
-            entries.set(url, name);
-        });
-        const domUrls = collectCandidateFileUrls();
-        for (let i = 0; i < domUrls.length; i++) {
-            if (!entries.has(domUrls[i])) {
-                entries.set(domUrls[i], "");
-            }
-        }
-        return entries;
-    }
-
-    function dispatchEntries(entries, fallbackName, cb) {
-        const pageTitleName = getFilename("", true);
-        let idx = 0;
-        const total = entries.size;
-        entries.forEach(function(capturedName, url) {
-            const base = capturedName || pageTitleName || extractNameFromUrl(url, fallbackName);
-            cb(url, appendIndexToFilename(base, idx, total));
-            idx++;
+            return 0;
         });
     }
 
-    function findFiles(cb, isRetry) {
-        try {
-            const entries = collectFileEntries();
-            if (entries.size === 0) {
-                if (!isRetry && triggerSinglePageDownloadButton()) {
-                    setTimeout(function() {
-                        findFiles(cb, true);
-                    }, LAZY_FETCH_WAIT_MS);
-                    return;
-                }
-                alert("Can't find any downloadable files. Select or click Download on the file in Mypikpak first, then run Detect Files again.");
-                return;
-            }
-            dispatchEntries(entries, DEFAULT_FILE_NAME, cb);
-        } catch (err) {
-            alert("File detection error: " + (err && err.message ? err.message : "unknown"));
-        }
-    }
-
-    function collectCandidateArchiveUrls(hasArchiveTitle) {
-        const urls = new Set();
-        const fallbackUrls = new Set();
-        const nodes = queryAllDeep("a[href], a[download], [data-download-url], [data-url], [data-href], [data-src]");
-        for (let i = 0; i < nodes.length; i++) {
-            const node = nodes[i];
-            const candidateUrl = getNodeCandidateUrl(node);
-            if (!isValidDownloadUrl(candidateUrl) || candidateUrl.startsWith("blob:")) {
-                continue;
-            }
-            const downloadAttr = node.getAttribute("download") || "";
-            const labelText = (node.textContent || "").trim();
-            const extractedName = extractNameFromUrl(candidateUrl, "");
-            if (ARCHIVE_EXTENSION_PATTERN.test(candidateUrl)
-                || ARCHIVE_NAME_PATTERN.test(downloadAttr)
-                || ARCHIVE_NAME_PATTERN.test(labelText)
-                || ARCHIVE_NAME_PATTERN.test(extractedName)) {
-                urls.add(candidateUrl);
-                continue;
-            }
-            if (hasArchiveTitle && (node.hasAttribute("download") || node.hasAttribute("data-download-url") || node.hasAttribute("data-url"))) {
-                fallbackUrls.add(candidateUrl);
-            }
-        }
-        return urls.size > 0 ? Array.from(urls) : Array.from(fallbackUrls);
-    }
-
-    function collectArchiveEntries(hasArchiveTitle) {
-        harvestRuntimeState();
-        const entries = new Map();
-        capturedArchives.forEach(function(name, url) {
-            entries.set(url, name);
-        });
-        if (entries.size === 0 && hasArchiveTitle) {
-            capturedFiles.forEach(function(name, url) {
-                if (!name || ARCHIVE_NAME_PATTERN.test(name)) {
-                    entries.set(url, name);
-                }
-            });
-        }
-        const domUrls = collectCandidateArchiveUrls(hasArchiveTitle);
-        for (let i = 0; i < domUrls.length; i++) {
-            if (!entries.has(domUrls[i])) {
-                entries.set(domUrls[i], "");
-            }
-        }
-        return entries;
-    }
-
-    function findArchives(cb, isRetry) {
-        try {
-            const pageTitleName = getFilename("", true);
-            const hasArchiveTitle = ARCHIVE_NAME_PATTERN.test(pageTitleName);
-            const entries = collectArchiveEntries(hasArchiveTitle);
-            if (entries.size === 0) {
-                if (!isRetry && triggerSinglePageDownloadButton()) {
-                    setTimeout(function() {
-                        findArchives(cb, true);
-                    }, LAZY_FETCH_WAIT_MS);
-                    return;
-                }
-                alert("Can't find any archive files (.zip/.rar/.7z). Open or click Download on the archive in Mypikpak first, then run Detect Archives again.");
-                return;
-            }
-            let idx = 0;
-            const total = entries.size;
-            entries.forEach(function(capturedName, url) {
-                const base = capturedName || (hasArchiveTitle ? pageTitleName : extractNameFromUrl(url, DEFAULT_ARCHIVE_NAME));
-                cb(url, appendIndexToFilename(base, idx, total));
-                idx++;
-            });
-        } catch (err) {
-            alert("Archive detection error: " + (err && err.message ? err.message : "unknown"));
-        }
-    }
-
-    installAllHooks();
-
-    GM_registerMenuCommand("Detect Videos", function() {
-        findVideos(triggerDownload);
-    }, "d");
-
-    GM_registerMenuCommand("Detect Files", function() {
-        findFiles(triggerDownload);
-    }, "f");
-
-    GM_registerMenuCommand("Detect Archives", function() {
-        findArchives(triggerDownload);
-    }, "a");
-})();
+    function startManagedDownload(url
